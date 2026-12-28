@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#111827">
+<title>Сканер номеров посылок</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1220;--panel:#151f30;--muted:#9aa8bb;--accent:#60a5fa;--ok:#34d399;--warn:#fbbf24}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#f3f6fb;font:16px system-ui,-apple-system,Segoe UI,sans-serif}
+main{max-width:760px;margin:auto;padding:16px 14px 36px}
+h1{font-size:23px;margin:6px 0 4px}p{color:var(--muted);margin:5px 0 14px;line-height:1.4}
+.panel{background:var(--panel);border:1px solid #29364a;border-radius:16px;padding:14px;margin:12px 0}
+video{width:100%;max-height:52vh;object-fit:contain;background:#05080e;border-radius:12px}
+.row{display:flex;gap:9px;flex-wrap:wrap;margin-top:10px}
+button{border:0;border-radius:12px;padding:13px 15px;font-size:15px;font-weight:650;background:#334155;color:white;cursor:pointer}
+button.primary{background:#2563eb}button.good{background:#047857}button:disabled{opacity:.45}
+.status{font-size:14px;color:var(--muted);margin-top:9px;min-height:20px}
+.candidate{font-size:clamp(23px,6vw,34px);font-weight:750;letter-spacing:.5px;overflow-wrap:anywhere;margin:8px 0}
+.count{font-size:28px;font-weight:750;color:var(--ok)}
+input[type=file]{max-width:100%;color:var(--muted)}
+textarea{width:100%;min-height:220px;background:#0b1220;color:#e5edf8;border:1px solid #344256;border-radius:10px;padding:10px;font:14px ui-monospace,monospace}
+.small{font-size:12px;color:var(--muted)}.hidden{display:none}
+label{display:flex;align-items:center;gap:8px;color:#dbe5f2;font-size:14px;margin-top:10px}
+hr{border:0;border-top:1px solid #29364a;margin:14px 0}
+</style>
+</head>
+<body>
+<main>
+<h1>Сканер номеров посылок</h1>
+<p>Наведи камеру на этикетку. Сканер ищет номер из трёх групп цифр через два дефиса. Увеличивает изображение и проверяет несколько вариантов контраста, включая инверсию для белых цифр на чёрном фоне. При расхождении вариантов номер не добавляется автоматически.</p>
+
+<section class="panel">
+  <video id="video" playsinline muted></video>
+  <div class="row">
+    <button class="primary" id="start">Включить камеру</button>
+    <button id="stop" disabled>Остановить</button>
+  </div>
+  <div class="status" id="status">Для камеры нужен доступ по HTTPS и разрешение браузера.</div>
+  <label><input type="checkbox" id="auto" checked> Автоматически добавлять только при совпадении OCR-проверок и двух повторных кадрах</label>
+  <label><input type="checkbox" id="beep" checked> Звуковой сигнал при добавлении</label>
+</section>
+
+<section class="panel">
+  <div class="small">Найденный номер</div>
+  <div class="candidate" id="candidate">Пока ничего не найдено</div>
+  <div class="row">
+    <button class="good" id="add" disabled>Добавить номер</button>
+    <button id="clearCandidate">Сбросить найденное</button>
+  </div>
+  <div class="status" id="ocrStatus">Загрузка распознавания начнётся после включения камеры.</div>
+</section>
+
+<section class="panel">
+  <div class="small">Сохранено уникальных номеров</div>
+  <div class="count" id="count">0</div>
+  <div class="row">
+    <button class="primary" id="export" disabled>Скачать CSV для Excel</button>
+    <button id="copy" disabled>Копировать список</button>
+    <button id="undo" disabled>Удалить последний</button>
+    <button id="clear">Очистить всё</button>
+  </div>
+  <hr>
+  <textarea id="list" readonly placeholder="Здесь появятся номера — по одному на строку"></textarea>
+  <div class="small">Список хранится в памяти этой страницы. Скачивай CSV периодически, чтобы не потерять результат при закрытии вкладки.</div>
+</section>
+
+<section class="panel">
+  <b>Если камера не распознаёт этикетку</b>
+  <p>Можно загрузить фотографию — приложение попробует найти номер на ней.</p>
+  <input type="file" id="photo" accept="image/*" capture="environment">
+  <div class="status" id="photoStatus"></div>
+</section>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+let stream=null, worker=null, running=false, busy=false, timer=null;
+let numbers=[], candidate="", previous="", repeatCount=0, lastAutoAt=0;
+const pattern=/(\d{2,})\s*[-–—]\s*(\d{1,})\s*[-–—]\s*(\d{1,})/g;
+
+function normalize(s){
+  return s.replace(/[–—−]/g,'-').replace(/[OoОо]/g,'0').replace(/[Il|Іі]/g,'1')
+          .replace(/[^\d-]/g,'').replace(/-{2,}/g,'-').replace(/^-|-$/g,'');
+}
+function findNumber(text){
+  // Принимаем только полную строку из трёх групп. Перенос строки между группами допустим.
+  const cleaned=text.replace(/[–—−]/g,'-').replace(/[OoОо]/g,'0')
+    .replace(/[Il|Іі]/g,'1').replace(/[ \t]*\r?\n[ \t]*/g,' ');
+  const matches=[...cleaned.matchAll(/(?:^|[^0-9])(\d{6,14})\s*-\s*(\d{2,6})\s*-\s*(\d{1,3})(?!\d)/g)];
+  if(!matches.length)return null;
+  // Не выбираем произвольно короткий обрывок, если OCR нашёл несколько вариантов.
+  const unique=[...new Set(matches.map(m=>m.slice(1).join('-')))];
+  return unique.length===1?unique[0]:null;
+}
+function makeVariants(source){
+  const base=document.createElement('canvas'),b=base.getContext('2d',{willReadFrequently:true});
+  const sw=source.videoWidth||source.naturalWidth||source.width;
+  const sh=source.videoHeight||source.naturalHeight||source.height;
+  if(!sw||!sh)throw new Error('Не удалось прочитать изображение.');
+  // Увеличение помогает OCR различать мелкие цифры, особенно в чёрной плашке.
+  base.width=Math.min(sw*2,2600);base.height=Math.round(sh*base.width/sw);
+  b.imageSmoothingEnabled=true;b.imageSmoothingQuality='high';b.drawImage(source,0,0,base.width,base.height);
+  const original=b.getImageData(0,0,base.width,base.height), gray=new Uint8Array(base.width*base.height);
+  let min=255,max=0;
+  for(let i=0,j=0;i<original.data.length;i+=4,j++){
+    const v=Math.round(.299*original.data[i]+.587*original.data[i+1]+.114*original.data[i+2]);
+    gray[j]=v;if(v<min)min=v;if(v>max)max=v;
+  }
+  // Контрастная серая версия.
+  const contrast=document.createElement('canvas');contrast.width=base.width;contrast.height=base.height;
+  const c=contrast.getContext('2d');const ci=c.createImageData(base.width,base.height);
+  const span=Math.max(1,max-min);
+  for(let j=0,k=0;j<gray.length;j++,k+=4){const v=Math.max(0,Math.min(255,Math.round((gray[j]-min)*255/span)));ci.data[k]=ci.data[k+1]=ci.data[k+2]=v;ci.data[k+3]=255;}
+  c.putImageData(ci,0,0);
+  // Чёрно-белая версия: повышает контраст границ символов.
+  const binary=document.createElement('canvas');binary.width=base.width;binary.height=base.height;
+  const x=binary.getContext('2d'),bi=x.createImageData(base.width,base.height);
+  // Порог по гистограмме (Оцу), чтобы подстраиваться под разное освещение.
+  const hist=new Array(256).fill(0);for(const v of gray)hist[v]++;
+  const total=gray.length;let sum=0;for(let i=0;i<256;i++)sum+=i*hist[i];
+  let sumB=0,wB=0,best=-1,threshold=128;
+  for(let t=0;t<256;t++){wB+=hist[t];if(!wB)continue;const wF=total-wB;if(!wF)break;sumB+=t*hist[t];const between=wB*wF*Math.pow(sumB/wB-(sum-sumB)/wF,2);if(between>best){best=between;threshold=t;}}
+  for(let j=0,k=0;j<gray.length;j++,k+=4){const v=gray[j]>threshold?255:0;bi.data[k]=bi.data[k+1]=bi.data[k+2]=v;bi.data[k+3]=255;}
+  x.putImageData(bi,0,0);
+  // Инверсия всего кадра превращает белые цифры на чёрной плашке в обычные тёмные цифры.
+  const inverted=document.createElement('canvas');inverted.width=binary.width;inverted.height=binary.height;
+  const ix=inverted.getContext('2d');ix.drawImage(binary,0,0);const ii=ix.getImageData(0,0,inverted.width,inverted.height);
+  for(let k=0;k<ii.data.length;k+=4){const v=255-ii.data[k];ii.data[k]=ii.data[k+1]=ii.data[k+2]=v;}
+  ix.putImageData(ii,0,0);
+  return [contrast,binary,inverted];
+}
+async function recognizeFullNumber(source){
+  const w=await ensureWorker(), variants=makeVariants(source), found=[];
+  // Несколько независимых вариантов изображения. Номер принимаем автоматически
+  // только если минимум два варианта дали один и тот же полный результат.
+  for(let i=0;i<variants.length;i++){
+    await w.setParameters({tessedit_pageseg_mode:i===0?'11':'6'});
+    const result=await w.recognize(variants[i]);
+    const n=findNumber(result.data.text);
+    if(n)found.push(n);
+  }
+  const counts={};for(const n of found)counts[n]=(counts[n]||0)+1;
+  const ranked=Object.entries(counts).sort((a,b)=>b[1]-a[1]);
+  const consensus=ranked.length===1&&ranked[0][1]>=2?ranked[0][0]:null;
+  return {candidate:consensus||(ranked.length===1?ranked[0][0]:null),consensus,found:[...new Set(found)]};
+}
+function render(){
+  $('count').textContent=numbers.length;
+  $('list').value=numbers.join('\n');
+  $('export').disabled=!numbers.length;
+  $('copy').disabled=!numbers.length;
+  $('undo').disabled=!numbers.length;
+}
+function beep(){
+  if(!$('beep').checked)return;
+  try{const c=new (window.AudioContext||window.webkitAudioContext)(),o=c.createOscillator(),g=c.createGain();o.connect(g);g.connect(c.destination);o.frequency.value=880;g.gain.value=.08;o.start();o.stop(c.currentTime+.12);o.onended=()=>c.close()}catch(e){}
+}
+function addNumber(n){
+  if(!n)return;
+  if(numbers.includes(n)){
+    $('ocrStatus').textContent='Уже есть в списке: '+n;
+    return;
+  }
+  numbers.push(n);render();beep();
+  $('ocrStatus').textContent='Добавлено: '+n;
+  candidate=n;$('candidate').textContent=n;$('add').disabled=true;
+  previous='';repeatCount=0;
+}
+function setCandidate(n){
+  candidate=n;$('candidate').textContent=n||'Пока ничего не найдено';$('add').disabled=!n||numbers.includes(n);
+}
+async function ensureWorker(){
+  if(worker)return worker;
+  if(!window.Tesseract)throw new Error('Не удалось загрузить модуль распознавания. Проверь интернет.');
+  $('ocrStatus').textContent='Загружаю распознавание текста…';
+  worker=await Tesseract.createWorker('eng',1,{logger:m=>{
+    if(m.status==='recognizing text')$('ocrStatus').textContent='Распознаю… '+Math.round((m.progress||0)*100)+'%';
+  }});
+  await worker.setParameters({tessedit_char_whitelist:'0123456789-–—OoIl|',preserve_interword_spaces:'1'});
+  return worker;
+}
+async function scanFrame(){
+  if(!running||busy)return;
+  busy=true;
+  try{
+    const v=$('video'),canvas=document.createElement('canvas'),ctx=canvas.getContext('2d');
+    if(v.readyState>=2){
+      canvas.width=v.videoWidth;canvas.height=v.videoHeight;
+      ctx.drawImage(v,0,0,canvas.width,canvas.height);
+      const result=await recognizeFullNumber(canvas),n=result.candidate;
+      if(n){
+        setCandidate(n);
+        if(result.consensus&&n===previous)repeatCount++;else if(result.consensus){previous=n;repeatCount=1}else{previous='';repeatCount=0;}
+        $('ocrStatus').textContent=result.consensus?'Совпали варианты распознавания: '+n+(numbers.includes(n)?' (уже в списке)':''):
+          'Есть только один вариант: '+n+'. Проверь цифры и добавь вручную, если всё верно.';
+        if($('auto').checked&&result.consensus&&repeatCount>=2&&Date.now()-lastAutoAt>2500&&!numbers.includes(n)){
+          addNumber(n);lastAutoAt=Date.now();
+        }
+      }else{
+        previous='';repeatCount=0;setCandidate('');
+        $('ocrStatus').textContent=result.found.length?'Варианты OCR не совпали ('+result.found.join(' / ')+'). Номер не добавлен — проверь вручную.':'Полный номер не найден. Обрывки не добавляются.';
+      }
+    }
+  }catch(e){$('ocrStatus').textContent='Ошибка распознавания: '+e.message}
+  finally{busy=false;if(running)timer=setTimeout(scanFrame,900)}
+}
+$('start').onclick=async()=>{
+  try{
+    if(!navigator.mediaDevices?.getUserMedia)throw new Error('Браузер не разрешил доступ к камере. Открой страницу по HTTPS в Chrome.');
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},audio:false});
+    $('video').srcObject=stream;await $('video').play();
+    running=true;$('start').disabled=true;$('stop').disabled=false;
+    $('status').textContent='Камера включена. Наводи на нижнюю строку этикетки.';
+    scanFrame();
+  }catch(e){$('status').textContent='Не удалось включить камеру: '+e.message}
+};
+$('stop').onclick=()=>{
+  running=false;clearTimeout(timer);
+  if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;
+  $('video').srcObject=null;$('start').disabled=false;$('stop').disabled=true;
+  $('status').textContent='Камера остановлена.';
+};
+$('add').onclick=()=>addNumber(candidate);
+$('clearCandidate').onclick=()=>{setCandidate('');previous='';repeatCount=0};
+$('undo').onclick=()=>{numbers.pop();render()};
+$('clear').onclick=()=>{if(confirm('Удалить все сохранённые в этой вкладке номера?')){numbers=[];render()}};
+$('copy').onclick=async()=>{try{await navigator.clipboard.writeText(numbers.join('\n'));$('ocrStatus').textContent='Список скопирован.'}catch(e){$('ocrStatus').textContent='Не удалось скопировать. Можно выделить текст в списке.'}};
+$('export').onclick=()=>{
+  const csv='\uFEFFНомер\r\n'+numbers.map(n=>'"'+n+'"').join('\r\n');
+  const blob=new Blob([csv],{type:'text/csv;charset=utf-8;'});
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='nomera-posylok.csv';a.click();URL.revokeObjectURL(a.href);
+};
+$('photo').onchange=async e=>{
+  const file=e.target.files[0];if(!file)return;
+  try{
+    $('photoStatus').textContent='Распознаю фотографию…';
+    const bitmap=await createImageBitmap(file),result=await recognizeFullNumber(bitmap),n=result.candidate;
+    if(n){setCandidate(n);$('photoStatus').textContent=result.consensus?'Совпали варианты: '+n+' — проверь и нажми «Добавить номер».':'Только один вариант OCR: '+n+' — обязательно проверь каждую цифру перед добавлением.'}
+    else {$('photoStatus').textContent=result.found.length?'Варианты распознавания расходятся: '+result.found.join(' / ')+'. Номер не добавлен.':'Не нашёл полный номер. Попробуй фото крупнее и чётче.';}
+  }catch(err){$('photoStatus').textContent='Ошибка: '+err.message}
+  e.target.value='';
+};
+window.addEventListener('beforeunload',()=>{if(stream)stream.getTracks().forEach(t=>t.stop());if(worker)worker.terminate()});
+</script>
+</body>
+</html>
